@@ -126,16 +126,32 @@ class AsyncModelRunnerOutput:
 
     invalid_req_indices: list[int]
 
-    def serialize(self, copy_stream: torch.cuda.Stream) -> ModelRunnerOutput:
-        default_stream = torch.cuda.current_stream()
-        with torch.cuda.stream(copy_stream):
-            copy_stream.wait_stream(default_stream)
-            sampled_token_ids_cpu = self.sampled_token_ids.to(
-                'cpu', non_blocking=True)
-        copy_stream.synchronize()
-        valid_sampled_token_ids = sampled_token_ids_cpu.tolist()
-        for i in self.invalid_req_indices:
-            valid_sampled_token_ids[i].clear()
+    def serialize(self) -> ModelRunnerOutput:
+        # For HPU and other non-CUDA devices, do direct CPU copy
+        sampled_token_ids_cpu = self.sampled_token_ids.to('cpu',
+                                                          non_blocking=True)
+
+        # Handle both 1D concatenated tensors and 2D tensors
+        if sampled_token_ids_cpu.dim() == 1:
+            # 1D tensor: reconstruct per-request structure using existing
+            # sampled_token_ids. This is the case for HPU where tokens are
+            # concatenated
+            valid_sampled_token_ids = []
+
+            # Use the existing sampled_token_ids structure from
+            # model_runner_output as template
+            for i, existing_tokens in enumerate(
+                    self.model_runner_output.sampled_token_ids):
+                if i in self.invalid_req_indices:
+                    valid_sampled_token_ids.append([])
+                else:
+                    # Keep the original structure for non-invalid requests
+                    valid_sampled_token_ids.append(existing_tokens)
+        else:
+            # 2D tensor: original behavior
+            valid_sampled_token_ids = sampled_token_ids_cpu.tolist()
+            for i in self.invalid_req_indices:
+                valid_sampled_token_ids[i].clear()
 
         output = self.model_runner_output
         output.sampled_token_ids = valid_sampled_token_ids

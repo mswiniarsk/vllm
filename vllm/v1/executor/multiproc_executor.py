@@ -19,7 +19,6 @@ from threading import Thread
 from typing import Any, Callable, Optional, Union, cast
 
 import cloudpickle
-import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -406,8 +405,9 @@ class WorkerProc:
         # Initializes a message queue for sending the model output
         self.worker_response_mq = MessageQueue(1, 1)
 
+        # Initialize async output handling
+        # (without CUDA streams for HPU compatibility)
         self.async_output_queue: queue.Queue = queue.Queue()
-        self.async_output_copy_stream = torch.cuda.Stream()
         self.async_output_copy_thread = Thread(
             target=self.async_output_busy_loop,
             daemon=True,
@@ -549,6 +549,12 @@ class WorkerProc:
             reader.close()
             worker = WorkerProc(*args, **kwargs)
 
+            # Start async output handling thread
+            async_thread = Thread(target=worker.async_output_busy_loop,
+                                  daemon=True,
+                                  name="AsyncOutputHandler")
+            async_thread.start()
+
             # Send READY once we know everything is loaded
             ready_writer.send({
                 "status":
@@ -597,7 +603,8 @@ class WorkerProc:
 
     def enqueue_worker_output(self, output: Any) -> None:
         if isinstance(output, AsyncModelRunnerOutput):
-            output = output.serialize(self.async_output_copy_stream)
+            # For non-CUDA devices (including HPU), serialize without streams
+            output = output.serialize()
         self.worker_response_mq.enqueue(
             (WorkerProc.ResponseStatus.SUCCESS, output))
 
@@ -631,4 +638,8 @@ class WorkerProc:
                 continue
 
             if output_rank is None or self.rank == output_rank:
-                self.async_output_queue.put(output)
+                if isinstance(output, AsyncModelRunnerOutput):
+                    self.async_output_queue.put(output)
+                else:
+                    self.worker_response_mq.enqueue(
+                        (WorkerProc.ResponseStatus.SUCCESS, output))
