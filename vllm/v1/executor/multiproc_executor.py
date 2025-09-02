@@ -209,6 +209,9 @@ class MultiprocExecutor(Executor):
         if self.is_failed:
             raise RuntimeError("Executor failed.")
 
+        logger.info("collective_rpc: Starting RPC call to %s, non_block=%s",
+                    method, non_block)
+
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
 
@@ -231,8 +234,12 @@ class MultiprocExecutor(Executor):
             def get_response(w: WorkerProcHandle,
                              dequeue_timeout: Optional[float] = None,
                              cancel_event: Optional[threading.Event] = None):
+                logger.info("get_response: About to dequeue from worker %s",
+                            w.rank)
                 status, result = w.worker_response_mq.dequeue(
                     timeout=dequeue_timeout, cancel=cancel_event)
+                logger.info("get_response: Successfully dequeued from "
+                            "worker %s", w.rank)
 
                 if status != WorkerProc.ResponseStatus.SUCCESS:
                     raise RuntimeError(
@@ -240,10 +247,14 @@ class MultiprocExecutor(Executor):
                         " stack trace above for the root cause")
                 return result
 
+            logger.info("collective_rpc: Collecting responses from %d workers",
+                        len(workers))
             for w in workers:
                 dequeue_timeout = None if deadline is None else (
                     deadline - time.monotonic())
 
+                logger.info("collective_rpc: Getting response from worker %s",
+                            w.rank)
                 if non_block:
                     result = self.io_thread_pool.submit(  # type: ignore
                         get_response, w, dequeue_timeout, self.shutdown_event)
@@ -251,9 +262,14 @@ class MultiprocExecutor(Executor):
                     result = get_response(w, dequeue_timeout)
 
                 responses.append(result)
+                logger.info("collective_rpc: Got response from worker %s",
+                            w.rank)
 
+            logger.info("collective_rpc: RPC call to %s completed "
+                        "successfully", method)
             return responses
         except TimeoutError as e:
+            logger.error("collective_rpc: RPC call to %s timed out", method)
             raise TimeoutError(f"RPC call to {method} timed out.") from e
 
     @staticmethod
@@ -407,12 +423,15 @@ class WorkerProc:
 
         # Initialize async output handling
         # (without CUDA streams for HPU compatibility)
-        self.async_output_queue: queue.Queue = queue.Queue()
+        # Increased queue size to prevent blocking
+        self.async_output_queue: queue.Queue = queue.Queue(maxsize=1000)
         self.async_output_copy_thread = Thread(
             target=self.async_output_busy_loop,
             daemon=True,
             name="WorkerAsyncOutputCopy")
+        logger.info("WorkerProc.__init__: Starting async output thread")
         self.async_output_copy_thread.start()
+        logger.info("WorkerProc.__init__: Async output thread started")
 
         # Initialize device and loads weights
         self.worker.init_device()
@@ -602,30 +621,76 @@ class WorkerProc:
         FAILURE = auto()
 
     def enqueue_worker_output(self, output: Any) -> None:
-        if isinstance(output, AsyncModelRunnerOutput):
-            # For non-CUDA devices (including HPU), serialize without streams
-            output = output.serialize()
-        self.worker_response_mq.enqueue(
-            (WorkerProc.ResponseStatus.SUCCESS, output))
+        try:
+            logger.info("enqueue_worker_output: Starting to process output")
+            if isinstance(output, AsyncModelRunnerOutput):
+                # For non-CUDA devices (including HPU), serialize without
+                # streams
+                logger.warning("Serializing AsyncModelRunnerOutput")
+                output = output.serialize()
+                logger.warning("AsyncModelRunnerOutput serialization completed")
+            logger.info("enqueue_worker_output: About to enqueue to "
+                        "worker_response_mq")
+            self.worker_response_mq.enqueue(
+                (WorkerProc.ResponseStatus.SUCCESS, output))
+            logger.info("enqueue_worker_output: Successfully enqueued output")
+        except Exception as e:
+            logger.exception("Error in enqueue_worker_output: %s", e)
+            # Send error response instead of hanging
+            self.worker_response_mq.enqueue(
+                (WorkerProc.ResponseStatus.FAILURE, str(e)))
 
     def async_output_busy_loop(self):
         """Entrypoint for the thread which handles outputs asynchronously."""
-        while True:
-            output = self.async_output_queue.get()
-            self.enqueue_worker_output(output)
+        logger.info("async_output_busy_loop: Starting async output thread")
+        try:
+            while True:
+                try:
+                    # Use timeout to avoid infinite blocking
+                    logger.info("async_output_busy_loop: Waiting for "
+                                "output...")
+                    output = self.async_output_queue.get(timeout=1.0)
+                    logger.info("async_output_busy_loop: Got output from "
+                                "queue, processing...")
+                    self.enqueue_worker_output(output)
+                    logger.info("async_output_busy_loop: Finished processing "
+                                "output")
+                except queue.Empty:
+                    # Check if we should continue running
+                    logger.info("async_output_busy_loop: Queue empty, "
+                                "continuing...")
+                    continue
+                except Exception as e:
+                    logger.exception("Error in async output processing: %s", e)
+                    # Continue processing other outputs
+                    continue
+        except Exception as e:
+            logger.exception("Fatal error in async_output_busy_loop: %s", e)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
+        logger.info("worker_busy_loop: Starting worker busy loop")
+        step_count = 0
         while True:
+            logger.info("worker_busy_loop: Waiting for RPC call...")
             method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue()
+            step_count += 1
+            logger.info("worker_busy_loop: Step %d - Received RPC call: %s",
+                        step_count, method)
 
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
                 elif isinstance(method, bytes):
                     func = partial(cloudpickle.loads(method), self.worker)
+                logger.info("worker_busy_loop: Step %d - About to execute %s",
+                            step_count, method)
                 output = func(*args, **kwargs)
+                logger.info("worker_busy_loop: Step %d - Execution completed",
+                            step_count)
             except Exception as e:
+                logger.exception("worker_busy_loop: Step %d - Exception in "
+                                 "execution: %s", step_count, e)
                 # Notes have been introduced in python 3.11
                 if hasattr(e, "add_note"):
                     e.add_note(traceback.format_exc())
@@ -637,9 +702,34 @@ class WorkerProc:
                         (WorkerProc.ResponseStatus.FAILURE, str(e)))
                 continue
 
+            logger.debug("worker_busy_loop: Step %d - Processing output for "
+                         "rank %s", step_count, output_rank)
             if output_rank is None or self.rank == output_rank:
                 if isinstance(output, AsyncModelRunnerOutput):
-                    self.async_output_queue.put(output)
+                    try:
+                        # Try to add to async queue, but fallback to sync if
+                        # needed
+                        self.async_output_queue.put_nowait(output)
+                        logger.warning("Queued AsyncModelRunnerOutput for "
+                                       "async processing")
+                    except queue.Full:
+                        # If async queue is full, serialize immediately
+                        logger.warning("Async output queue full, "
+                                       "serializing synchronously")
+                        try:
+                            serialized_output = output.serialize()
+                            self.worker_response_mq.enqueue((
+                                WorkerProc.ResponseStatus.SUCCESS,
+                                serialized_output))
+                        except Exception as e:
+                            logger.exception("Error in synchronous "
+                                             "serialization: %s", e)
+                            self.worker_response_mq.enqueue(
+                                (WorkerProc.ResponseStatus.FAILURE, str(e)))
                 else:
+                    logger.debug("worker_busy_loop: Step %d - Enqueueing "
+                                 "regular output", step_count)
                     self.worker_response_mq.enqueue(
                         (WorkerProc.ResponseStatus.SUCCESS, output))
+            logger.info("worker_busy_loop: Step %d - Completed processing",
+                        step_count)

@@ -128,6 +128,7 @@ class AsyncModelRunnerOutput:
 
     def serialize(self) -> ModelRunnerOutput:
         # For HPU and other non-CUDA devices, do direct CPU copy
+        print(f"Serializing AsyncModelRunnerOutput")
         sampled_token_ids_cpu = self.sampled_token_ids.to('cpu',
                                                           non_blocking=True)
 
@@ -155,6 +156,7 @@ class AsyncModelRunnerOutput:
 
         output = self.model_runner_output
         output.sampled_token_ids = valid_sampled_token_ids
+        print(f"Finished serializing AsyncModelRunnerOutput")
         return output
 
 
